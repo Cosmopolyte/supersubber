@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a subtitle for a different film with the same title could count as found. The subtitle sites tag their entries with the film's IMDb ID; when SuperSubber knows the IMDb ID of the video, entries tagged with another ID are now ignored. A short film "The Piano Tuner" from 2010 no longer counts for the 2026 film.
+- When the IMDb ID is known but no site has a subtitle for it yet, the Recognized column showed only the number. It now shows the title and year from IMDb, for example "The Piano Tuner · 2026 · IMDb tt42412044" after SET.
+
 ## 1.6.9 — 2026-11-13
 
 - Fix: a series or film named in another language in the file name, such as "Der Herr der Ringe: Die Ringe der Macht", was not found although the subtitle sites have it under the English title. When a search comes back empty, the title is now looked up on IMDb, which knows the local titles, and the search is repeated with the IMDb ID. This replaces the narrower rule from 1.6.7 that only did this for film titles with a number. The ID used is shown in the IMDb column and in the log and can be changed with SET.

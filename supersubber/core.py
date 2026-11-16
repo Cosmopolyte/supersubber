@@ -562,6 +562,34 @@ _IMDB_RE = re.compile(r"tt\d{7,10}")
 _IMDB_KINDS = {False: ("movie", "tvMovie", "video"), True: ("tvSeries", "tvMiniSeries")}
 
 
+def _imdb_suggest(query: str) -> list:
+    """Zeilen der IMDb-Vorschlagssuche zu einer Anfrage — Titel oder tt-ID. Leer, wenn IMDb nicht antwortet."""
+    import requests
+    from urllib.parse import quote
+    try:
+        r = requests.get(f"https://v3.sg.media-imdb.com/suggestion/x/{quote(query.lower())}.json",
+                         timeout=6, headers={"User-Agent": "SuperSubber"})
+        r.raise_for_status()
+        return r.json().get("d", [])
+    except Exception as e:  # noqa: BLE001
+        _LOG.debug("imdb suggest %r failed: %s", query, e)
+        return []
+
+
+def _imdb_title(imdb_id: str, episode: bool) -> str:
+    """Titel zu einer IMDb-ID für die Spalte „Recognized“, wenn kein Treffer ihn liefern kann: Zum Film gibt es
+    noch keine Untertitel, oder die ID kam per SET. Vorher stand dann nur „IMDb tt…“ da („The Piano Tuner“ 2026,
+    Cosmo 2026-11-16). Die Vorschlagssuche löst eine tt-ID direkt auf. Filme mit Jahr, Serien ohne, wie bei den
+    Treffer-Titeln. Eine Anfrage, nur in diesem Fall."""
+    want = _imdb_num(imdb_id)
+    for row in _imdb_suggest(imdb_id):
+        if _imdb_num(row.get("id")) != want or not row.get("l"):
+            continue
+        y = row.get("y")
+        return f"{row['l']} · {y}" if y and not episode else str(row["l"])
+    return ""
+
+
 def _imdb_lookup(title: str, year: int | None, episode: bool = False) -> tuple[str, str, int | None] | None:
     """Titel → IMDb-ID über die IMDb-Vorschlagssuche, der Rückfall, wenn die Titelsuche bei den Providern nichts
     bringt: Die Quellen kennen den Titel dann so nicht — Landessprache im Dateinamen („Der Herr der Ringe: Die
@@ -571,22 +599,12 @@ def _imdb_lookup(title: str, year: int | None, episode: bool = False) -> tuple[s
     sie. Genommen wird der erste Treffer der passenden Art, Film oder Serie; ein bekanntes Jahr muss bis auf
     eins passen. Ein gleichlautender Titel gewinnt vor dem Alias-Treffer. Die ID steht im Log und in der
     IMDb-Spalte und lässt sich per SET korrigieren."""
-    import requests
     from subliminal.utils import sanitize
-    from urllib.parse import quote
     want = sanitize(title)
     if not want:
         return None
-    try:
-        r = requests.get(f"https://v3.sg.media-imdb.com/suggestion/x/{quote(title.lower())}.json",
-                         timeout=6, headers={"User-Agent": "SuperSubber"})
-        r.raise_for_status()
-        rows = r.json().get("d", [])
-    except Exception as e:  # noqa: BLE001
-        _LOG.debug("imdb lookup %r failed: %s", title, e)
-        return None
     fits = []
-    for row in rows:
+    for row in _imdb_suggest(title):
         rid = str(row.get("id", ""))
         if not rid.startswith("tt") or row.get("qid") not in _IMDB_KINDS[episode]:
             continue
@@ -738,6 +756,21 @@ def _id_match(sub, imdb_id: str, episode: bool) -> bool:
         field = "series_imdb_id" if episode else "movie_imdb_id"
         return _imdb_num(getattr(sub, field, None)) == want
     return False
+
+
+def _id_conflict(sub, imdb_id: str, episode: bool) -> bool:
+    """Trägt dieser Treffer laut Quelle eine andere IMDb-ID als die bekannte? Dann ist es ein anderer Film, der
+    nur gleich heißt: Der französische Kurzfilm „The Piano Tuner“ von 2010 erreichte zum Film von 2026 die
+    Mindestpunktzahl über Titel und Land (Cosmo, 2026-11-16). Nur .com und .org nennen IDs, Treffer ohne ID
+    bleiben. Bei Folgen zählt die Serien-ID von .com; .org nennt dort die ID der Folge, die ist nicht vergleichbar."""
+    if sub.provider_name == "opensubtitlescom":
+        field = "series_imdb_id" if episode else "movie_imdb_id"
+    elif sub.provider_name == "opensubtitles" and not episode:
+        field = "movie_imdb_id"
+    else:
+        return False
+    own = _imdb_num(getattr(sub, field, None))
+    return own is not None and own != _imdb_num(imdb_id)
 
 
 def _score_fn(v, imdb_id: str | None = None):
@@ -1013,6 +1046,7 @@ def _search_item(pool, it: Item, log: Log, tr: Tr, manual_id: str | None = None,
                 it.min_score = movie_scores["title"] + (movie_scores["year"] if getattr(v, "year", None) else 0)
         v = it.v
         want = {Language.fromietf(l) for l in langs + sdh_langs}
+        lookup_title = ""
         with _ProviderWatch(on_provider or (lambda name: None)):
             it.candidates = list(it.candidates) + (list(pool.list_subtitles(v, want)) if want else [])
         if fresh and want and not it.imdb_id and not _any_hit(it, v, want):
@@ -1024,15 +1058,27 @@ def _search_item(pool, it: Item, log: Log, tr: Tr, manual_id: str | None = None,
             hit = _imdb_lookup(str(name or ""), getattr(v, "year", None), episode)
             if hit:
                 it.imdb_id, it.imdb_source = hit[0], "lookup"
+                lookup_title = f"{hit[1]} · {hit[2]}" if hit[2] and not episode else hit[1]
                 log(tr("c_imdb_lookup", id=hit[0], title=hit[1], year=hit[2] or "?"))
                 _set_video_ids(v, it.imdb_id)
                 with _ProviderWatch(on_provider or (lambda name: None)):
                     it.candidates = list(pool.list_subtitles(v, want))
+        if it.imdb_id:
+            # Treffer, die laut Quelle zu einer anderen IMDb-ID gehören, sind ein anderer Film gleichen Namens.
+            # Ein Hash-Treffer bleibt: der ist dieses Video, dann stimmt eher unsere ID nicht — falsche NFO
+            episode = isinstance(v, Episode)
+            keep = [s for s in it.candidates if not _id_conflict(s, it.imdb_id, episode) or "hash" in s.get_matches(v)]
+            if len(keep) != len(it.candidates):
+                _LOG.debug("%s: dropped %d candidates carrying another IMDb ID", it.video.name,
+                           len(it.candidates) - len(keep))
+                it.candidates = keep
         if fresh and it.imdb_id:
-            # mit ID zählt, was die Provider zur ID sagen — nicht der aus dem Pfad geratene Titel
+            # mit ID zählt, was die Provider zur ID sagen — nicht der aus dem Pfad geratene Titel. Ohne Treffer zur
+            # ID den Titel bei IMDb holen, sonst stünde nur die Nummer in der Spalte
             se = _se(v) if isinstance(v, Episode) else ""
             by_id = [s for s in it.candidates if _id_match(s, it.imdb_id, isinstance(v, Episode))]
-            title = _title_from_candidates(by_id, isinstance(v, Episode)) or f"IMDb {it.imdb_id}"
+            title = (_title_from_candidates(by_id, isinstance(v, Episode)) or lookup_title
+                     or _imdb_title(it.imdb_id, isinstance(v, Episode)) or f"IMDb {it.imdb_id}")
             it.recognized = " · ".join(x for x in (title, se) if x)
             if manual_id and not it.recognized.startswith("IMDb "):
                 it.recognized += f" · IMDb {manual_id}"
